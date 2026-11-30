@@ -31,6 +31,7 @@ import {
 	waitForAssetState,
 } from './asset-marketplace';
 import { acquireAssetObserverNetwork } from './asset-observers';
+import { operationWithDeadline } from './fetch-with-deadline';
 import {
 	ARWEAVE_OBSERVER_QUORUM_CHECK_MS,
 	ARWEAVE_OBSERVER_QUORUM_GRACE_MS,
@@ -49,6 +50,7 @@ export const DEFAULT_REGISTRATION_FEE = 0n;
 const DEFAULT_OFFER_DEADLINE = 20;
 const SIGNATURE_WINDOW_BLOCKS = 40;
 const PRICE_REQUEST_CONCURRENCY = 8;
+const PROPAGATION_TIMEOUT_MS = 180_000;
 /**
  * The arweave-scheduler only sequences a transaction once it sits 10 blocks
  * below the network tip, so a dispatched transaction cannot affect process
@@ -1677,22 +1679,29 @@ export type ConfirmTransactionOptions = {
  */
 async function withTransactionWatcher<T>(
 	txId: string,
-	options: ConfirmTransactionOptions,
-	run: (context: { watcher: TxWatcher; settlement: Promise<void>; quorum: () => Promise<never> }) => Promise<T>
+	options: ConfirmTransactionOptions & { resumeListing?: boolean },
+	run: (context: {
+		watcher: TxWatcher;
+		settlement: Promise<void>;
+		quorum: () => Promise<never>;
+		signal?: AbortSignal;
+	}) => Promise<T>
 ): Promise<T> {
 	const observerLease = acquireAssetObserverNetwork();
 	const network = observerLease.network;
-	try {
+	const observe = async (signal?: AbortSignal) => {
 		await observerLease.ready;
+		signal?.throwIfAborted();
 		const watcher = network.watch(txId, {
 			target: options.target ?? 1,
 			minObservers: ARWEAVE_OBSERVER_QUORUM_MINIMUM,
 			propagation: 'all',
-			notFoundTimeout: 180_000,
+			notFoundTimeout: PROPAGATION_TIMEOUT_MS,
 		});
+		let abortWatch: () => void;
 		const settlement = new Promise<void>((resolve, reject) => {
-			const abort = () => reject(options.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
-			options.signal?.addEventListener('abort', abort, { once: true });
+			abortWatch = () => reject(signal?.reason);
+			signal?.addEventListener('abort', abortWatch, { once: true });
 			watcher.on('consensus', (consensus) => {
 				options.onViews?.(watcher.views());
 				options.onConsensus?.(consensus);
@@ -1738,12 +1747,24 @@ async function withTransactionWatcher<T>(
 			});
 		try {
 			watcher.start();
-			return await run({ watcher, settlement, quorum });
+			return await run({ watcher, settlement, quorum, signal });
 		} finally {
+			signal?.removeEventListener('abort', abortWatch!);
 			clearInterval(quorumMonitor);
 			waiting.clear();
 			watcher.stop();
 		}
+	};
+	try {
+		// The watcher's notFoundTimeout only fires after a completed poll with zero sightings.
+		// A saved listing gets one deadline across discovery, resubmission and observation.
+		if (options.resumeListing) {
+			return await operationWithDeadline(observe, options.signal, {
+				timeoutMs: PROPAGATION_TIMEOUT_MS,
+				timeoutError: 'transaction-propagation-timeout',
+			});
+		}
+		return await observe(options.signal);
 	} finally {
 		observerLease.release();
 	}
@@ -1776,11 +1797,11 @@ export async function dispatchAndConfirm(
 	transaction: PreparedTransaction,
 	options: ConfirmTransactionOptions & { resumeListing?: boolean } = {}
 ): Promise<void> {
-	await withTransactionWatcher(transaction.id, options, async ({ watcher, settlement, quorum }) => {
+	await withTransactionWatcher(transaction.id, options, async ({ watcher, settlement, quorum, signal }) => {
 		const dispatchController = new AbortController();
-		const abortDispatch = () => dispatchController.abort(options.signal?.reason);
-		if (options.signal?.aborted) abortDispatch();
-		else options.signal?.addEventListener('abort', abortDispatch, { once: true });
+		const abortDispatch = () => dispatchController.abort(signal?.reason);
+		if (signal?.aborted) abortDispatch();
+		else signal?.addEventListener('abort', abortDispatch, { once: true });
 		try {
 			const dispatch = (async () => {
 				let dispatchError: unknown;
@@ -1819,7 +1840,7 @@ export async function dispatchAndConfirm(
 			if (!dispatchController.signal.aborted) {
 				dispatchController.abort(new DOMException('Transaction observation finished', 'AbortError'));
 			}
-			options.signal?.removeEventListener('abort', abortDispatch);
+			signal?.removeEventListener('abort', abortDispatch);
 		}
 	});
 }
