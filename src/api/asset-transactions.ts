@@ -1762,9 +1762,19 @@ export async function confirmTransactionId(txId: string, options: ConfirmTransac
 	});
 }
 
+async function savedListingSeen(watcher: TxWatcher, signal: AbortSignal): Promise<boolean> {
+	// poll() shares the watcher's current round. "Seen" suppresses a POST; the
+	// existing settlement and exact-order checks still decide success.
+	const consensus = await watcher.poll();
+	signal.throwIfAborted();
+	if (consensus.seen > 0) return true;
+	if (consensus.state === 'not-found') return false;
+	throw new Error('listing-status-unavailable');
+}
+
 export async function dispatchAndConfirm(
 	transaction: PreparedTransaction,
-	options: ConfirmTransactionOptions = {}
+	options: ConfirmTransactionOptions & { resumeListing?: boolean } = {}
 ): Promise<void> {
 	await withTransactionWatcher(transaction.id, options, async ({ watcher, settlement, quorum }) => {
 		const dispatchController = new AbortController();
@@ -1774,6 +1784,7 @@ export async function dispatchAndConfirm(
 		try {
 			const dispatch = (async () => {
 				let dispatchError: unknown;
+				if (options.resumeListing && (await savedListingSeen(watcher, dispatchController.signal))) return;
 				for (let attempt = 0; attempt < 2; attempt += 1) {
 					try {
 						await transaction.dispatch(dispatchController.signal);
@@ -1781,6 +1792,12 @@ export async function dispatchAndConfirm(
 						break;
 					} catch (error) {
 						dispatchError = error;
+						if (
+							options.resumeListing &&
+							error instanceof TransactionDispatchRejectedError &&
+							(await savedListingSeen(watcher, dispatchController.signal))
+						)
+							return;
 						if (
 							isAmbiguousDispatchError(error) &&
 							(await waitUntilSeen(watcher, 15_000, dispatchController.signal))

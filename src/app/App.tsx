@@ -1373,7 +1373,13 @@ function OperationActivityProvider({ children }: React.PropsWithChildren) {
 	);
 	const updateOperation = React.useCallback((id: string, operation: Operation) => {
 		setActivities((current) =>
-			current.map((activity) => (activity.id === id ? { ...activity, operation } : activity))
+			current.map((activity) => {
+				if (activity.id !== id) return activity;
+				// Once the dialog owns a signed listing, it must report the result
+				// even after success removes the persisted recovery record.
+				const origin = operation.kind === 'sell' && operation.resumeId ? 'runtime' : activity.origin;
+				return { ...activity, operation, origin };
+			})
 		);
 	}, []);
 	const remove = React.useCallback((id: string) => {
@@ -12620,6 +12626,7 @@ function OperationDialog({
 			setConsensus(null);
 			await runtime.dispatchAndConfirm(prepared, {
 				signal,
+				resumeListing: operation.kind === 'sell' && !newlyPrepared,
 				target: ASSET_TRANSACTION_CONFIRMATION_TARGET,
 				onViews: setViews,
 				onConsensus: setConsensus,
