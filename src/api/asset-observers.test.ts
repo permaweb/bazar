@@ -150,13 +150,13 @@ describe('assetObserverNetworkOptions outside PermawebOS', () => {
 		expect(options.transport).toBeInstanceOf(GatewayFirstObserverTransport);
 	});
 
-	it('keeps the PermawebOS relay on a PermawebOS host before a wallet connects', () => {
+	it('uses Bazar observers while the injected PermawebOS wallet is disconnected', () => {
 		vi.stubGlobal('window', { aoFetch: permawebOsFetch, dispatchEvent: vi.fn() });
 
 		const options = assetObserverNetworkOptions(location({}));
 
-		expect(options['relay-with']).toBeTruthy();
-		expect(options).not.toHaveProperty('transport');
+		expect(options).not.toHaveProperty('relay-with');
+		expect(options.transport).toBeInstanceOf(GatewayFirstObserverTransport);
 	});
 
 	it('sends https observers direct and http nodes through the relay with a single Accept type', async () => {

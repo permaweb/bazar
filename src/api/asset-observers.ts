@@ -7,7 +7,7 @@ import {
 	type WeaveNetworkOptions,
 } from 'weave-wrangler';
 
-import { arweaveGatewayFromLocation, observerRelayFromLocation, prefersPermawebOsAo } from 'helpers/config';
+import { arweaveGatewayFromLocation, observerRelayFromLocation, usesPermawebOsAo } from 'helpers/config';
 
 import { aoFetch } from './ao';
 import { ArweaveObserverNetwork } from './arweave-observers';
@@ -27,7 +27,7 @@ export type AssetObserverNetworkLease = {
 	network: ArweaveObserverNetwork;
 	ready: ReturnType<ArweaveObserverNetwork['ready']>;
 	/**
-	 * Whether a watch should report a lasting observer shortfall. Off on a PermawebOS host,
+	 * Whether a watch should report a lasting observer shortfall. Off while PermawebOS routes this session,
 	 * whose policy relay and background discovery behave as before.
 	 */
 	quorumGuard: boolean;
@@ -69,10 +69,9 @@ export class GatewayFirstObserverTransport implements ObserverTransport {
 }
 
 /**
- * Observer discovery options. On a PermawebOS host the network policy assigns
- * the observer relay (falling back to the serving peer before a wallet
- * connects) and all observer traffic goes through it, failing closed without
- * one. Elsewhere observers are the selected gateway plus Arweave's own nodes,
+ * Observer discovery options. With PermawebOS routing active, the policy selects
+ * the observer relay and all observer traffic goes through it. A policy
+ * without an observer relay fails closed. Elsewhere observers are the selected gateway plus Arweave's own nodes,
  * asked through {@link GatewayFirstObserverTransport}: without a relay-capable
  * AO peer only the gateway is reachable, which cannot form a quorum, and the
  * watch says so (see `observerQuorumUnavailable`).
@@ -85,7 +84,7 @@ export function assetObserverNetworkOptions(location: Location = window.location
 		syncTolerance: 2,
 		maxObservers: ARWEAVE_OBSERVER_HEALTHY_TARGET,
 	};
-	if (prefersPermawebOsAo(location)) {
+	if (usesPermawebOsAo(location)) {
 		if (!relay) throw new Error('No AO peer is configured.');
 		return { ...base, fetch: aoFetch(), 'relay-with': relay };
 	}
@@ -138,7 +137,7 @@ export function acquireAssetObserverNetwork(location: Location = window.location
 	return {
 		network: entry.network,
 		ready: entry.ready,
-		quorumGuard: !prefersPermawebOsAo(location),
+		quorumGuard: !usesPermawebOsAo(location),
 		release() {
 			if (released) return;
 			released = true;
