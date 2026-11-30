@@ -4,6 +4,8 @@ import { connectPermawebOsTestWallet } from '../test/permaweb-os';
 
 const control = vi.hoisted(() => ({
 	dispatchAborted: false,
+	ready: vi.fn<() => Promise<void>>(),
+	poll: vi.fn<() => Promise<{ state: string; seen: number }>>(),
 	networkOptions: undefined as Record<string, unknown> | undefined,
 	networkStopped: false,
 	watcherStopped: false,
@@ -23,13 +25,14 @@ vi.mock('./arweave-observers', () => ({
 		constructor(options: Record<string, unknown>) {
 			control.networkOptions = options;
 		}
-		async ready() {}
+		ready = control.ready;
 		// A healthy network: enough reachable observers for a quorum.
 		active() {
 			return [{}, {}, {}];
 		}
 		watch() {
 			return {
+				poll: control.poll,
 				on(event: string, listener: (...args: any[]) => void) {
 					let listeners = control.listeners.get(event);
 					if (!listeners) control.listeners.set(event, (listeners = new Set()));
@@ -107,6 +110,8 @@ describe('transaction dispatch observation', () => {
 		control.watcherStopped = false;
 		control.outcome = 'timeout';
 		control.seen = 0;
+		control.ready.mockReset().mockResolvedValue(undefined);
+		control.poll.mockReset().mockResolvedValue({ state: 'not-found', seen: 0 });
 		control.listeners.clear();
 		const aoFetch = vi.fn(async () => new Response()) as unknown as PermawebOsAoFetch;
 		Object.defineProperty(aoFetch, 'peers', { value: ['https://permawebos-peer.example'] });
@@ -205,6 +210,143 @@ describe('transaction dispatch observation', () => {
 		afterEach(async () => {
 			controller.abort();
 			await vi.advanceTimersByTimeAsync(0);
+		});
+
+		const resumeListing = (dispatch: () => Promise<void>) =>
+			track(
+				dispatchAndConfirm({ id: TX_ID, dispatch } as any, { resumeListing: true, signal: controller.signal })
+			);
+
+		it.each(['pending', 'confirmed'])('only watches a saved listing an observer saw as %s', async (state) => {
+			control.poll.mockResolvedValue({ state, seen: 1 });
+			const dispatch = vi.fn(async () => undefined);
+			const result = resumeListing(dispatch);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(dispatch).not.toHaveBeenCalled();
+			expect(result.status).toBe('pending');
+			control.emit('settled');
+			await vi.advanceTimersByTimeAsync(0);
+			expect(result.status).toBe('resolved');
+		});
+
+		it('ends a saved listing check after 180 seconds when one observer sees it but consensus never settles', async () => {
+			control.poll.mockResolvedValue({ state: 'pending', seen: 1 });
+			const dispatch = vi.fn(async () => undefined);
+			const result = resumeListing(dispatch);
+			await vi.advanceTimersByTimeAsync(179_999);
+			expect(result.status).toBe('pending');
+			await vi.advanceTimersByTimeAsync(1);
+			expect(result.error).toEqual(new Error('transaction-propagation-timeout'));
+			expect(dispatch).not.toHaveBeenCalled();
+			expect(control.watcherStopped).toBe(true);
+			expect(control.networkStopped).toBe(true);
+			expect(vi.getTimerCount()).toBe(0);
+		});
+
+		it('releases stalled discovery at the deadline and never starts a late watch', async () => {
+			let ready!: () => void;
+			control.ready.mockImplementationOnce(() => new Promise((resolve) => (ready = resolve)));
+			const dispatch = vi.fn(async () => undefined);
+			const result = resumeListing(dispatch);
+			await vi.advanceTimersByTimeAsync(180_000);
+			try {
+				expect(result.error).toEqual(new Error('transaction-propagation-timeout'));
+				expect(control.networkStopped).toBe(true);
+			} finally {
+				ready();
+				await vi.advanceTimersByTimeAsync(0);
+			}
+			expect(control.poll).not.toHaveBeenCalled();
+			expect(dispatch).not.toHaveBeenCalled();
+		});
+
+		it.each([false, true])('bounds a stalled observer poll (after gateway rejection: %s)', async (recheck) => {
+			let finishPoll!: () => void;
+			if (recheck) control.poll.mockResolvedValueOnce({ state: 'not-found', seen: 0 });
+			control.poll.mockImplementationOnce(
+				() => new Promise((resolve) => (finishPoll = () => resolve({ state: 'not-found', seen: 0 })))
+			);
+			const dispatch = vi.fn(async () => {
+				throw new TransactionDispatchRejectedError(400, 'rejected');
+			});
+			const result = resumeListing(dispatch);
+			await vi.advanceTimersByTimeAsync(180_000);
+			expect(result.error).toEqual(new Error('transaction-propagation-timeout'));
+			expect(control.watcherStopped).toBe(true);
+			expect(control.networkStopped).toBe(true);
+			finishPoll();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(dispatch).toHaveBeenCalledTimes(recheck ? 1 : 0);
+		});
+
+		it('submits the saved signature after observers report it missing', async () => {
+			const dispatch = vi.fn(async () => undefined);
+			const result = resumeListing(dispatch);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(control.poll).toHaveBeenCalledOnce();
+			expect(dispatch).toHaveBeenCalledOnce();
+			expect(result.status).toBe('pending');
+			control.emit('settled');
+			await vi.advanceTimersByTimeAsync(0);
+			expect(result.status).toBe('resolved');
+		});
+
+		it('leaves an inconclusive saved listing resumable without posting', async () => {
+			control.poll.mockResolvedValue({ state: 'unknown', seen: 0 });
+			const dispatch = vi.fn(async () => undefined);
+			const result = resumeListing(dispatch);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(dispatch).not.toHaveBeenCalled();
+			expect((result.error as Error).message).toBe('listing-status-unavailable');
+		});
+
+		it('checks for propagation if resubmission races a gateway rejection', async () => {
+			control.poll.mockResolvedValueOnce({ state: 'not-found', seen: 0 });
+			control.poll.mockResolvedValueOnce({ state: 'pending', seen: 1 });
+			const dispatch = vi.fn(async () => {
+				throw new TransactionDispatchRejectedError(400, 'rejected');
+			});
+			const result = resumeListing(dispatch);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(dispatch).toHaveBeenCalledOnce();
+			expect(control.poll).toHaveBeenCalledTimes(2);
+			expect(result.status).toBe('pending');
+			control.emit('settled');
+			await vi.advanceTimersByTimeAsync(0);
+			expect(result.status).toBe('resolved');
+		});
+
+		it.each([
+			['unknown', 'listing-status-unavailable'],
+			['not-found', 'invalid signature'],
+		])('rechecks a rejected saved submission when observers report %s', async (state, message) => {
+			control.poll.mockResolvedValueOnce({ state: 'not-found', seen: 0 });
+			control.poll.mockResolvedValueOnce({ state, seen: 0 });
+			const dispatch = vi.fn(async () => {
+				throw new TransactionDispatchRejectedError(400, 'invalid signature');
+			});
+			const result = resumeListing(dispatch);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(dispatch).toHaveBeenCalledOnce();
+			expect((result.error as Error).message).toBe(message);
+		});
+
+		it('does not post after a saved-listing check is cancelled', async () => {
+			let finishPoll!: () => void;
+			control.poll.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						finishPoll = () => resolve({ state: 'not-found', seen: 0 });
+					})
+			);
+			const dispatch = vi.fn(async () => undefined);
+			const result = resumeListing(dispatch);
+			await vi.advanceTimersByTimeAsync(0);
+			controller.abort();
+			finishPoll();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(result.status).toBe('rejected');
+			expect(dispatch).not.toHaveBeenCalled();
 		});
 
 		it('re-posts an ambiguous failure once after 15 s unseen, then throws after the second 15 s wait', async () => {

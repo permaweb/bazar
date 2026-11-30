@@ -2571,6 +2571,7 @@ function FungibleOperationDialog({
 			setConsensus(null);
 			await dispatchAndConfirm(prepared, {
 				signal,
+				resumeListing: operation.kind === 'sell' && !newlyPrepared,
 				target: ASSET_TRANSACTION_CONFIRMATION_TARGET,
 				onViews: setViews,
 				onConsensus: setConsensus,

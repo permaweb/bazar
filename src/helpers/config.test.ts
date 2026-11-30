@@ -384,6 +384,19 @@ describe('Arweave gateway routing', () => {
 		);
 	});
 
+	it('keeps the configured relay when a different wallet connects alongside PermawebOS', async () => {
+		vi.stubEnv('VITE_ARWEAVE_OBSERVER_RELAY', 'https://relay.example');
+		vi.resetModules();
+		const config = await import('./config');
+		const scope = {
+			aoFetch: vi.fn() as unknown as PermawebOsAoFetch,
+			permawebConnect: { connect: async () => undefined, sign: async () => undefined },
+			arweaveWallet: { connect: async () => undefined, sign: async () => undefined },
+		};
+		config.setAoWalletConnection('a'.repeat(43), scope);
+		expect(config.observerRelayFromLocation(location(), scope)).toBe('https://relay.example');
+	});
+
 	it('ignores a VITE_ARWEAVE_OBSERVER_RELAY that is not an http(s) origin', async () => {
 		vi.stubEnv('VITE_ARWEAVE_OBSERVER_RELAY', 'ftp://relay.example');
 		vi.resetModules();

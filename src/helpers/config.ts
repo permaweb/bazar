@@ -421,10 +421,11 @@ export function observerRelayFromLocation(
 	if (usesPermawebOsAo(location, scope)) {
 		const policy = currentPermawebOsNetworkPolicy(scope);
 		if (policy) return policy.ao.observerRelay?.url ?? '';
+		return gatewaysFromLocation(location, scope)[0] ?? '';
 	}
 	// A deployment whose first AO peer is not a relay names one (an AO-Core node
 	// that runs `~relay@1.0`) with `VITE_ARWEAVE_OBSERVER_RELAY`.
-	if (configuredObserverRelay && !prefersPermawebOsAo(location, scope)) {
+	if (configuredObserverRelay) {
 		try {
 			const relay = new URL(configuredObserverRelay);
 			if (['http:', 'https:'].includes(relay.protocol) && !relay.username && !relay.password) return relay.origin;
