@@ -50,6 +50,8 @@ export type ArweaveUploadAdapter = {
 	verifyTransaction?: (transaction: any) => Promise<boolean>;
 	getActiveAddress?: () => Promise<string>;
 	getUploader?: (transaction: any) => Promise<ArweaveChunkUploader | undefined>;
+	/** Called while signed data is being sent; the returned function is called once it stops. */
+	whileSending?: () => () => void;
 };
 
 export type AtomicAssetUploaderOptions = {
@@ -157,6 +159,7 @@ export class AtomicAssetUploader {
 		options.onTransaction?.(signed.id);
 		options.onPhase?.('uploading');
 		if (uploadKey) unfinishedUploads.set(uploadKey, signed);
+		const stopSending = this.#adapter.whileSending?.();
 		try {
 			await this.#post(signed, options.signal);
 			if (uploadKey) unfinishedUploads.delete(uploadKey);
@@ -166,6 +169,8 @@ export class AtomicAssetUploader {
 				unfinishedUploads.delete(uploadKey);
 			}
 			throw cause;
+		} finally {
+			stopSending?.();
 		}
 		return signed.id;
 	}

@@ -260,6 +260,18 @@ export type AssetMintClientOptions = {
 	permanentContentGateway?: string;
 };
 
+/** Has the browser confirm before the page closes: only this page has the rest of the data. */
+function holdPageOpen(): () => void {
+	const page = globalThis.window;
+	if (typeof page?.addEventListener !== 'function') return () => {};
+	const confirmLeave = (event: BeforeUnloadEvent) => {
+		event.preventDefault();
+		event.returnValue = true;
+	};
+	page.addEventListener('beforeunload', confirmLeave);
+	return () => page.removeEventListener('beforeunload', confirmLeave);
+}
+
 export class AssetMintClient {
 	#fetch: typeof fetch;
 	#uploader: AtomicAssetUploader;
@@ -321,6 +333,7 @@ export class AssetMintClient {
 						? candidate.call((await getArweave()).transactions, transaction)
 						: undefined;
 				},
+				whileSending: holdPageOpen,
 			},
 		});
 	}

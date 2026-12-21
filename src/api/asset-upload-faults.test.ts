@@ -247,3 +247,31 @@ describe('trying a failed upload again', () => {
 		expect(gateway.headers.size).toBe(2);
 	});
 });
+
+describe('closing the page while data is being sent', () => {
+	it.each<[string, Parameters<typeof fakeGateway>[0]]>([
+		['finishes', {}],
+		['fails', { tx: [400, 400, 400] }],
+	])('asks for confirmation only until the upload %s', async (_name, faults) => {
+		const page = new EventTarget();
+		const leave = () => {
+			const event = new Event('beforeunload', { cancelable: true });
+			page.dispatchEvent(event);
+			return event.defaultPrevented;
+		};
+		vi.stubGlobal('window', page);
+		const gateway = fakeGateway(faults);
+		const whileSending: boolean[] = [];
+		const send = gateway.fetch.getMockImplementation()!;
+		gateway.fetch.mockImplementation((input, init) => {
+			if (new Request(input, init).method === 'POST') whileSending.push(leave());
+			return send(input, init);
+		});
+
+		await mint(gateway, 700_005);
+
+		expect(whileSending.length).toBeGreaterThan(0);
+		expect(whileSending.every(Boolean)).toBe(true);
+		expect(leave()).toBe(false);
+	});
+});
