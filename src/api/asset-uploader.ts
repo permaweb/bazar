@@ -26,8 +26,14 @@ export type AssetUploadSignContext = {
 	signal?: AbortSignal;
 };
 
+/** The parts of arweave-js's TransactionUploader this module drives. */
 export type ArweaveChunkUploader = {
 	isComplete: boolean;
+	/** Set once the gateway holds the header, which is what the wallet pays for. */
+	txPosted?: boolean;
+	lastResponseStatus?: number;
+	/** arweave-js sleeps 28 to 40 seconds before its next call while this is set. */
+	lastResponseError?: string;
 	uploadChunk(): Promise<unknown>;
 };
 
@@ -52,6 +58,16 @@ export type AtomicAssetUploaderOptions = {
 	gateway: string;
 	maxUploadAttempts?: number;
 };
+
+/** Tries for one chunk: about eight minutes, since the wallet has paid by the time chunks are sent. */
+const MAX_CHUNK_ATTEMPTS = 20;
+const MAX_CHUNK_RETRY_DELAY_MS = 30_000;
+
+/**
+ * Signed transactions whose upload failed, by owner and content. Trying the same upload again
+ * sends the same transaction, so a header the gateway already took is not paid for twice.
+ */
+const unfinishedUploads = new Map<string, any>();
 
 /**
  * Shared transaction publisher for every Bazar asset upload path.
@@ -125,13 +141,37 @@ export class AtomicAssetUploader {
 			await this.assertBalance(owner, reward, options.signal);
 		}
 		options.signal?.throwIfAborted();
-		options.onPhase?.('signing');
 		const transaction = await this.#createTransaction(
 			request.target ? { data: request.data, target: request.target, quantity: '1' } : { data: request.data },
 			options.signal
 		);
-		for (const [name, value] of Object.entries(tags)) transaction.addTag(name, value);
-		const signed = await this.#adapter.signTransaction(transaction, { owner, signal: options.signal });
+		const uploadKey = transaction.data_root
+			? JSON.stringify([this.#gateway, owner, request.target, transaction.data_root, Object.entries(tags)])
+			: undefined;
+		let signed = uploadKey && unfinishedUploads.get(uploadKey);
+		if (!signed) {
+			options.onPhase?.('signing');
+			for (const [name, value] of Object.entries(tags)) transaction.addTag(name, value);
+			signed = await this.#sign(transaction, owner, options.signal);
+		}
+		options.onTransaction?.(signed.id);
+		options.onPhase?.('uploading');
+		if (uploadKey) unfinishedUploads.set(uploadKey, signed);
+		try {
+			await this.#post(signed, options.signal);
+			if (uploadKey) unfinishedUploads.delete(uploadKey);
+		} catch (cause) {
+			// The gateway refused this transaction and does not hold it, so the next try needs a new one.
+			if (uploadKey && cause instanceof Error && cause.message === 'mint-upload-400') {
+				unfinishedUploads.delete(uploadKey);
+			}
+			throw cause;
+		}
+		return signed.id;
+	}
+
+	async #sign(transaction: any, owner: string, signal?: AbortSignal): Promise<any> {
+		const signed = await this.#adapter.signTransaction(transaction, { owner, signal });
 		if (!ARWEAVE_ID.test(signed?.id)) throw new Error('wallet-returned-unsigned-transaction');
 		let signerAddress: string;
 		try {
@@ -145,10 +185,7 @@ export class AtomicAssetUploader {
 		if (signerAddress !== owner) {
 			throw new Error('wallet-account-changed');
 		}
-		options.onTransaction?.(signed.id);
-		options.onPhase?.('uploading');
-		await this.#post(signed, options.signal);
-		return signed.id;
+		return signed;
 	}
 
 	/** Reads from the gateway, trying again after a dropped connection, a 429 or a 5xx. */
@@ -179,25 +216,73 @@ export class AtomicAssetUploader {
 		}
 	}
 
+	/** Whether the gateway already holds the transaction, pending or mined. */
+	async #isHeld(id: string, signal?: AbortSignal): Promise<boolean> {
+		try {
+			const response = await this.#fetch(`${this.#gateway}/tx/${id}/status`, { signal });
+			if (response.status !== 200) return response.status === 202;
+			return typeof (await response.json())?.block_height === 'number';
+		} catch (cause) {
+			if (signal?.aborted || isAbortError(cause)) throw cause;
+			return false;
+		}
+	}
+
+	/**
+	 * Sends the header, then each chunk, through arweave-js. Its own policy is one try for the
+	 * header and a 28 to 40 second sleep after any chunk error, so the waits are set here.
+	 */
+	async #postInChunks(uploader: ArweaveChunkUploader, id: string, signal?: AbortSignal): Promise<void> {
+		let failures = 0;
+		while (!uploader.isComplete) {
+			signal?.throwIfAborted();
+			const sendingHeader = uploader.txPosted === false;
+			uploader.lastResponseStatus = 0;
+			uploader.lastResponseError = '';
+			let refused = false;
+			try {
+				await uploader.uploadChunk();
+			} catch (cause) {
+				if (signal?.aborted || isAbortError(cause)) throw cause;
+				refused = true;
+			}
+			if (!refused && !uploader.lastResponseError) {
+				failures = 0;
+				continue;
+			}
+			failures += 1;
+			if (sendingHeader) {
+				if (uploader.lastResponseStatus === 400 && (await this.#isHeld(id, signal))) {
+					uploader.txPosted = true;
+					failures = 0;
+					continue;
+				}
+				if (failures === this.#maxUploadAttempts) {
+					throw new Error(`mint-upload-${uploader.lastResponseStatus || 'network'}`);
+				}
+				await delay(failures * 750, signal);
+				continue;
+			}
+			// A throw here is arweave-js's list of chunk errors that a retry cannot fix.
+			if (refused || failures === MAX_CHUNK_ATTEMPTS) throw new Error('mint-upload-incomplete');
+			await delay(Math.min(1000 * 2 ** (failures - 1), MAX_CHUNK_RETRY_DELAY_MS), signal);
+		}
+	}
+
 	async #post(transaction: any, signal?: AbortSignal): Promise<void> {
 		const chunks = transaction?.chunks?.chunks;
 		if (Array.isArray(chunks) && chunks.length > 1 && this.#adapter.getUploader) {
 			const uploader = await this.#adapter.getUploader(transaction);
-			if (uploader) {
-				while (!uploader.isComplete) {
-					signal?.throwIfAborted();
-					await uploader.uploadChunk();
-				}
-				return;
-			}
+			if (uploader) return this.#postInChunks(uploader, transaction.id, signal);
 		}
 
 		const serializable =
 			typeof transaction.toJSON === 'function' ? transaction.toJSON() : JSON.parse(JSON.stringify(transaction));
 		serializable.id = transaction.id;
 		// The transaction is already signed with a fixed id, so re-posting it is
-		// idempotent (the gateway answers 208 for a tx it already holds). A dropped
-		// connection is retried like a bad status; abort still stops at once.
+		// idempotent: the gateway answers 208 while it is pending and 400 once it is
+		// mined, which its status tells apart from a refusal. A dropped connection is
+		// retried like a bad status; abort still stops at once.
 		for (let attempt = 1; attempt <= this.#maxUploadAttempts; attempt += 1) {
 			let failure: string;
 			try {
@@ -208,6 +293,7 @@ export class AtomicAssetUploader {
 					signal,
 				});
 				if ([200, 202, 208].includes(response.status)) return;
+				if (response.status === 400 && (await this.#isHeld(transaction.id, signal))) return;
 				failure = `mint-upload-${response.status}`;
 			} catch (cause) {
 				if (signal?.aborted || isAbortError(cause)) throw cause;

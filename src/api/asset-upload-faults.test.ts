@@ -162,3 +162,88 @@ describe('gateway reads before signing', () => {
 		expect(gateway.calls.filter((call) => call.includes('/wallet/'))).toHaveLength(1);
 	});
 });
+
+describe('uploads larger than one chunk', () => {
+	it.each<[string, Parameters<typeof fakeGateway>[0], number]>([
+		['the header is refused with 503', { tx: [503] }, 2],
+		['the header is refused with 429', { tx: [429] }, 2],
+		['the header connection drops', { tx: ['drop'] }, 2],
+		['the header lands but its reply is lost', { tx: ['lost'] }, 2],
+		['one chunk is refused', { chunk: [400] }, 2],
+		['one chunk connection drops', { chunk: ['drop'] }, 2],
+		['a chunk is refused three times', { chunk: [400, 400, 400] }, 10],
+	])('finishes with one payment when %s', async (_name, faults, limit) => {
+		const gateway = fakeGateway(faults);
+		const sign = vi.fn();
+		const { error, seconds } = await mint(gateway, 700_001, sign);
+
+		expect(error).toBeUndefined();
+		expect(seconds).toBeLessThan(limit);
+		expect(sign).toHaveBeenCalledOnce();
+		expect(gateway.headers.size).toBe(1);
+		expect(gateway.complete()).toBe(true);
+	});
+
+	it('reports an unreachable gateway after three tries of the header', async () => {
+		const gateway = fakeGateway({ tx: ['drop', 'drop', 'drop'] });
+		const { error } = await mint(gateway, 700_002);
+
+		expect(error?.message).toBe('mint-upload-network');
+		expect(gateway.calls.filter((call) => call === 'POST /tx')).toHaveLength(3);
+		expect(gateway.calls).not.toContain('POST /chunk');
+	});
+});
+
+describe('trying a failed upload again', () => {
+	it('finishes the paid transaction instead of paying for another', async () => {
+		const gateway = fakeGateway({ chunk: Array(20).fill(400) });
+		const sign = vi.fn();
+		const failed = await mint(gateway, 700_003, sign);
+
+		expect(failed.error?.message).toBe('mint-upload-incomplete');
+		expect(mintErrorMessage(failed.error)).toMatch(/took your payment.*without charging you again/);
+		expect(gateway.complete()).toBe(false);
+
+		// By the time the creator tries again, the header is mined and arweave.net answers 400 to it.
+		const [id] = gateway.headers.keys();
+		gateway.mined.add(id);
+		const retried = await mint(gateway, 700_003, sign);
+
+		expect(retried.value?.processId).toBe(id);
+		expect(sign).toHaveBeenCalledOnce();
+		expect(gateway.headers.size).toBe(1);
+		expect(gateway.complete()).toBe(true);
+	});
+
+	it('does not pay twice for a one-chunk file whose replies were all lost', async () => {
+		const gateway = fakeGateway({ tx: ['lost', 'drop', 'drop'] });
+		const sign = vi.fn();
+		expect((await mint(gateway, 1001, sign)).error?.message).toBe('mint-upload-network');
+		expect((await mint(gateway, 1001, sign)).error).toBeUndefined();
+
+		expect(sign).toHaveBeenCalledOnce();
+		expect(gateway.headers.size).toBe(1);
+	});
+
+	it.each([1002, 700_004])(
+		'signs a new transaction after the gateway refused the first (%i bytes)',
+		async (bytes) => {
+			const gateway = fakeGateway({ tx: [400, 400, 400] });
+			const sign = vi.fn();
+			expect((await mint(gateway, bytes, sign)).error?.message).toBe('mint-upload-400');
+			expect((await mint(gateway, bytes, sign)).error).toBeUndefined();
+
+			expect(sign).toHaveBeenCalledTimes(2);
+			expect(gateway.headers.size).toBe(1);
+		}
+	);
+
+	it('mints the same file again as a new asset once the first has finished', async () => {
+		const gateway = fakeGateway();
+		const first = await mint(gateway, 1003);
+		const second = await mint(gateway, 1003);
+
+		expect(second.value?.processId).not.toBe(first.value?.processId);
+		expect(gateway.headers.size).toBe(2);
+	});
+});
