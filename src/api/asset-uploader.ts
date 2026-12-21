@@ -84,9 +84,7 @@ export class AtomicAssetUploader {
 	async price(bytes: number, signal?: AbortSignal, target?: string): Promise<bigint> {
 		if (!Number.isSafeInteger(bytes) || bytes < 0) throw new TypeError('upload-byte-length-invalid');
 		if (target) assertAddress(target, 'invalid-upload-target');
-		const response = await this.#fetch(`${this.#gateway}/price/${bytes}${target ? `/${target}` : ''}`, {
-			signal,
-		});
+		const response = await this.#read(`/price/${bytes}${target ? `/${target}` : ''}`, 'mint-price-network', signal);
 		if (!response.ok) throw new Error(`mint-price-${response.status}`);
 		const value = (await response.text()).trim();
 		if (!/^\d+$/.test(value)) throw new Error('mint-price-invalid');
@@ -102,7 +100,7 @@ export class AtomicAssetUploader {
 
 	async assertBalance(owner: string, required: bigint, signal?: AbortSignal): Promise<void> {
 		assertAddress(owner, 'invalid-mint-owner');
-		const response = await this.#fetch(`${this.#gateway}/wallet/${owner}/balance`, { signal });
+		const response = await this.#read(`/wallet/${owner}/balance`, 'wallet-balance-network', signal);
 		if (!response.ok) throw new Error(`wallet-balance-${response.status}`);
 		const value = (await response.text()).trim();
 		if (!/^\d+$/.test(value)) throw new Error('wallet-balance-invalid');
@@ -128,8 +126,9 @@ export class AtomicAssetUploader {
 		}
 		options.signal?.throwIfAborted();
 		options.onPhase?.('signing');
-		const transaction = await this.#adapter.createTransaction(
-			request.target ? { data: request.data, target: request.target, quantity: '1' } : { data: request.data }
+		const transaction = await this.#createTransaction(
+			request.target ? { data: request.data, target: request.target, quantity: '1' } : { data: request.data },
+			options.signal
 		);
 		for (const [name, value] of Object.entries(tags)) transaction.addTag(name, value);
 		const signed = await this.#adapter.signTransaction(transaction, { owner, signal: options.signal });
@@ -150,6 +149,34 @@ export class AtomicAssetUploader {
 		options.onPhase?.('uploading');
 		await this.#post(signed, options.signal);
 		return signed.id;
+	}
+
+	/** Reads from the gateway, trying again after a dropped connection, a 429 or a 5xx. */
+	async #read(path: string, networkError: string, signal?: AbortSignal): Promise<Response> {
+		for (let attempt = 1; ; attempt += 1) {
+			const last = attempt === this.#maxUploadAttempts;
+			try {
+				const response = await this.#fetch(`${this.#gateway}${path}`, { signal });
+				if (last || (response.status !== 429 && response.status < 500)) return response;
+			} catch (cause) {
+				if (signal?.aborted || isAbortError(cause)) throw cause;
+				if (last) throw new Error(networkError);
+			}
+			await delay(attempt * 750, signal);
+		}
+	}
+
+	/** Building the transaction reads its fee and anchor from the gateway; nothing is signed yet. */
+	async #createTransaction(attributes: Record<string, unknown>, signal?: AbortSignal): Promise<any> {
+		for (let attempt = 1; ; attempt += 1) {
+			try {
+				return await this.#adapter.createTransaction(attributes);
+			} catch (cause) {
+				if (signal?.aborted || isAbortError(cause)) throw cause;
+				if (attempt === this.#maxUploadAttempts) throw new Error('mint-prepare-failed');
+			}
+			await delay(attempt * 750, signal);
+		}
 	}
 
 	async #post(transaction: any, signal?: AbortSignal): Promise<void> {
