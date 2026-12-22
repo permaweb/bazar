@@ -9781,8 +9781,10 @@ body input:focus-visible {
 	.home-section {
 		overflow: visible;
 	}
+	/* Not sticky here, but still positioned: its backdrop-filter makes it a stacking context,
+	   and without z-index the asset cards after it paint over the open filter menus. */
 	.home-section-heading {
-		position: static;
+		position: relative;
 	}
 	.home-assets {
 		border-left: 0;
