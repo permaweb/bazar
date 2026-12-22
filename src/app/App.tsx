@@ -13985,10 +13985,16 @@ export function mintErrorMessage(error: unknown, context: MintErrorContext = 'up
 			? `Your wallet signed this transaction, but the Arweave gateway did not accept it, so as far as Bazar can tell it was not published or charged. Try again; ${FUNGIBLE_LOGO_REUSED}`
 			: 'Your wallet signed this upload, but the Arweave gateway did not accept it, so as far as Bazar can tell it was not published or charged. Its transaction ID is listed in Transaction activity. Check your connection and try again; your earlier uploads are kept.';
 	}
-	if (/^mint-price-(?:\d+|invalid)$/.test(value)) {
+	if (value === 'mint-upload-incomplete') {
+		return 'Arweave took your payment, but the file did not finish uploading. Keep this page open and try again with the same file and details: Bazar finishes this upload without charging you again.';
+	}
+	if (value === 'mint-prepare-failed') {
+		return `The Arweave gateway did not respond, so this upload was not signed or charged. Try again in a moment; ${earlier}`;
+	}
+	if (/^mint-price-(?:\d+|invalid|network)$/.test(value)) {
 		return `Arweave network fees could not be checked. Try again in a moment; ${earlier}`;
 	}
-	if (/^wallet-balance-(?:\d+|invalid)$/.test(value)) {
+	if (/^wallet-balance-(?:\d+|invalid|network)$/.test(value)) {
 		return `Your AR balance could not be checked. Try again in a moment; ${earlier}`;
 	}
 	return friendly[value] ?? (fungible ? FUNGIBLE_MINT_ERROR_FALLBACK : MINT_ERROR_FALLBACK);

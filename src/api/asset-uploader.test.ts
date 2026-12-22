@@ -67,7 +67,10 @@ describe('atomic asset uploader', () => {
 			owner
 		);
 
-		expect(created).toEqual([{ data: new Uint8Array([1, 2, 3]) }, { data: JSON.stringify({ name: 'CLI token' }) }]);
+		expect(created).toEqual([
+			{ data: new Uint8Array([1, 2, 3]), reward: '2' },
+			{ data: JSON.stringify({ name: 'CLI token' }), reward: '2' },
+		]);
 		expect(posted).toEqual(['https://gateway.example/tx', 'https://gateway.example/tx']);
 	});
 
@@ -272,7 +275,53 @@ describe('atomic asset uploader', () => {
 
 			await uploader.upload({ ...request, target }, owner);
 
-			expect(created).toEqual([{ data: 'payload', target, quantity: '1' }]);
+			expect(created).toEqual([{ data: 'payload', target, quantity: '1', reward: '2' }]);
+		});
+	});
+
+	describe('L1 reward', () => {
+		function rewardUploader(price: string) {
+			const created: Array<Record<string, unknown>> = [];
+			const uploader = new AtomicAssetUploader({
+				gateway: 'https://gateway.example',
+				fetch: vi.fn(async (input: RequestInfo | URL) => {
+					const url = String(input);
+					if (url.includes('/price/')) return new Response(price);
+					if (url.includes('/wallet/')) return new Response('1000000');
+					return new Response('', { status: 200 });
+				}),
+				adapter: {
+					createTransaction: vi.fn(async (attributes) => {
+						created.push(attributes);
+						return transaction();
+					}),
+					signTransaction: vi.fn(async (held) => {
+						held.id = 'A'.repeat(43);
+						held.owner = 'signed-owner';
+						return held;
+					}),
+					ownerToAddress: vi.fn(async () => owner),
+				},
+			});
+			return { uploader, created };
+		}
+
+		it.each([
+			['0', 0n],
+			['1', 2n],
+			['100', 101n],
+			['1000', 1010n],
+			['1001', 1012n],
+		])('quotes a network price of %s winston as %s, rounded up from 1% more', async (price, reward) => {
+			await expect(rewardUploader(price).uploader.price(3)).resolves.toBe(reward);
+		});
+
+		it.each([false, true])('pays the quoted reward on the transaction (preflighted: %s)', async (preflighted) => {
+			const { uploader, created } = rewardUploader('1000');
+
+			await uploader.upload({ data: 'payload', tags: {} }, owner, { preflighted });
+
+			expect(created).toEqual([{ data: 'payload', reward: '1010' }]);
 		});
 	});
 });
