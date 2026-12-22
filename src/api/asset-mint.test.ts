@@ -111,7 +111,8 @@ describe('asset mint contract', () => {
 			}),
 		}).estimate({ name: 'Repeated sizes', description: '', files: Array(10).fill(file) });
 
-		expect(estimate).toMatchObject({ assetCount: 10, transactionCount: 12, total: 84n });
+		// 12 transactions at the 7 winston network price plus 1%, rounded up to 8 each.
+		expect(estimate).toMatchObject({ assetCount: 10, transactionCount: 12, total: 96n });
 		expect(new Set(calls).size).toBe(calls.length);
 		expect(calls.length).toBeLessThan(12);
 	});
@@ -137,7 +138,7 @@ describe('asset mint contract', () => {
 			}),
 		}).estimate({ name: 'Distinct sizes', description: '', files });
 
-		expect(estimate.total).toBe(12n);
+		expect(estimate.total).toBe(24n);
 		expect(calls).toBeGreaterThan(8);
 		expect(maxActive).toBe(8);
 	});
@@ -512,7 +513,7 @@ describe('asset mint contract', () => {
 			files: [new File([new Uint8Array([1])], 'signal.png', { type: 'image/png' })],
 		});
 
-		expect(estimate).toEqual({ assetCount: 1, total: 6n, transactionCount: 3 });
+		expect(estimate).toEqual({ assetCount: 1, total: 9n, transactionCount: 3 });
 		expect(fetchMock).toHaveBeenCalledTimes(3);
 	});
 
@@ -627,7 +628,7 @@ describe('asset mint contract', () => {
 			collection: { id: collection.id, manifestId: ids[2], total: 2 },
 		});
 		expect(createTransaction).toHaveBeenLastCalledWith(
-			{ data: '', target: collection.id, quantity: '1' },
+			{ data: '', target: collection.id, quantity: '1', reward: '2' },
 			'use_wallet'
 		);
 		expect(fetchMock).toHaveBeenCalledWith(`https://arweave.net/price/0/${collection.id}`, {
@@ -812,7 +813,7 @@ describe('asset mint contract', () => {
 		it('rejects a collection mint the wallet cannot pay for in full', async () => {
 			const harness = shortWalletHarness();
 			const estimate = await harness.client.estimate({ name: 'Short', description: '', files: harness.files });
-			expect(estimate.total).toBe(500n);
+			expect(estimate.total).toBe(505n);
 
 			await expect(
 				harness.client.mint({ name: 'Short', description: '', files: harness.files }, owner, {
@@ -828,11 +829,11 @@ describe('asset mint contract', () => {
 		});
 
 		it('rejects an append the wallet cannot pay for once the target-priced update is included', async () => {
-			// 3 assets + manifest = 400 would fit a 450 balance; the carrier update
-			// priced against the collection target makes it 500.
+			// 3 assets + manifest = 404 would fit a 450 balance; the carrier update
+			// priced against the collection target makes it 505.
 			const harness = shortWalletHarness({ balance: '450' });
 			const estimate = await harness.client.estimateAppend(collection, harness.files);
-			expect(estimate.total).toBe(500n);
+			expect(estimate.total).toBe(505n);
 
 			await expect(
 				harness.client.append(collection, harness.files, owner, { allowHighCost: true })
@@ -846,7 +847,7 @@ describe('asset mint contract', () => {
 		});
 
 		it('still runs a collection mint whose balance covers the whole estimate exactly', async () => {
-			const harness = shortWalletHarness({ balance: '500' });
+			const harness = shortWalletHarness({ balance: '505' });
 
 			await harness.client.mint({ name: 'Exact', description: '', files: harness.files }, owner, {
 				allowHighCost: true,
@@ -947,9 +948,9 @@ describe('asset mint contract', () => {
 			await expect(client.mint(input, owner, { onArtworkUploaded })).rejects.toThrow();
 			expect(onArtworkUploaded.mock.calls).toEqual([[id('A')]]);
 			expect(await client.estimate({ ...input, artworkId: id('A') })).toEqual({
-				assetReward: 1n,
+				assetReward: 2n,
 				artworkReward: 0n,
-				total: 1n,
+				total: 2n,
 				assetBytes: 4,
 				artworkBytes: 0,
 				transactionCount: 1,
@@ -992,7 +993,7 @@ describe('asset mint contract', () => {
 			expect(await client.estimate(input, undefined, minted)).toMatchObject({
 				assetCount: 4,
 				transactionCount: 4,
-				total: 4n,
+				total: 8n,
 			});
 
 			const result = await client.mint(input, owner, { allowHighCost: true, minted, onAssetMinted });
@@ -1113,7 +1114,7 @@ describe('asset mint contract', () => {
 			expect(await client.estimateAppend(collection, files, undefined, minted)).toMatchObject({
 				assetCount: 2,
 				transactionCount: 3,
-				total: 3n,
+				total: 6n,
 			});
 			const result = await client.append(collection, files, owner, {
 				allowHighCost: true,
@@ -1323,7 +1324,7 @@ describe('asset mint contract', () => {
 		});
 
 		it('mints when the balance covers the price exactly', async () => {
-			const harness = moneyHarness({ price: '5', balance: '5' });
+			const harness = moneyHarness({ price: '500', balance: '505' });
 
 			await new AssetMintClient(harness.clientOptions).mint(mintInput(), owner);
 
@@ -1355,7 +1356,8 @@ describe('asset mint contract', () => {
 		);
 
 		it('mints at exactly the ordinary cost ceiling without asking for confirmation', async () => {
-			const harness = moneyHarness({ price: ORDINARY_MINT_COST_MAX_WINSTON.toString(), balance: plentiful });
+			// 99,009,900,990 plus 1%, rounded up, is exactly the ceiling.
+			const harness = moneyHarness({ price: '99009900990', balance: plentiful });
 
 			await expect(new AssetMintClient(harness.clientOptions).mint(mintInput(), owner)).resolves.toMatchObject({
 				processId: id('A'),
@@ -1484,9 +1486,9 @@ describe('asset mint contract', () => {
 		});
 
 		expect(estimate).toEqual({
-			assetReward: 3n,
-			artworkReward: 3n,
-			total: 6n,
+			assetReward: 4n,
+			artworkReward: 4n,
+			total: 8n,
 			assetBytes: 4,
 			artworkBytes: 2,
 			transactionCount: 2,
@@ -1620,7 +1622,7 @@ describe('asset mint contract', () => {
 			owner
 		);
 
-		expect(createTransaction).toHaveBeenCalledWith({ data: new Uint8Array([7, 8, 9]) }, 'use_wallet');
+		expect(createTransaction).toHaveBeenCalledWith({ data: new Uint8Array([7, 8, 9]), reward: '2' }, 'use_wallet');
 		expect(asset.addTag).not.toHaveBeenCalledWith('asset-data', expect.anything());
 		expect(result).toMatchObject({ mediaId: processId, processId, asset: { id: processId, mediaId: processId } });
 	});
@@ -1801,9 +1803,9 @@ describe('asset mint contract', () => {
 		});
 
 		await expect(client.estimateFungible(input, logoFile)).resolves.toMatchObject({
-			processReward: 5n,
-			logoReward: 5n,
-			reward: 10n,
+			processReward: 6n,
+			logoReward: 6n,
+			reward: 12n,
 			transactionCount: 2,
 		});
 		const phases: string[] = [];
@@ -1816,7 +1818,11 @@ describe('asset mint contract', () => {
 			onTransaction: (transaction) => published.push(transaction),
 		});
 
-		expect(createTransaction).toHaveBeenNthCalledWith(1, { data: new Uint8Array([1, 2, 3]) }, 'use_wallet');
+		expect(createTransaction).toHaveBeenNthCalledWith(
+			1,
+			{ data: new Uint8Array([1, 2, 3]), reward: '6' },
+			'use_wallet'
+		);
 		expect(logoTransaction.addTag).toHaveBeenCalledWith('content-type', 'image/png');
 		expect(logoTransaction.addTag).toHaveBeenCalledWith('type', 'Token-Logo');
 		expect(processTransaction.addTag).toHaveBeenCalledWith('logo', logoId);
@@ -1825,7 +1831,7 @@ describe('asset mint contract', () => {
 		expect(processTransaction.addTag).toHaveBeenCalledWith('total-supply', '1000000000000000');
 		expect(createTransaction).toHaveBeenNthCalledWith(
 			2,
-			{ data: expect.stringContaining('"name":"Signal Token"') },
+			{ data: expect.stringContaining('"name":"Signal Token"'), reward: '6' },
 			'use_wallet'
 		);
 		expect(phases).toEqual(['signing-logo', 'uploading-logo', 'signing', 'uploading']);
@@ -1946,7 +1952,7 @@ describe('mint high-cost gate', () => {
 		});
 
 		await expect(client.estimateResume(draft)).resolves.toEqual({
-			assetReward: 100_000_000_001n,
+			assetReward: 101_000_000_002n,
 			assetBytes: 52_428_800,
 		});
 		expect(fetchMock.mock.calls.map(([input, init]) => [String(input), init?.method])).toEqual([

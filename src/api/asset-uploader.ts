@@ -1,6 +1,8 @@
 import { signedTransactionSignerAddress } from './arweave-transaction-signature';
 
 const ARWEAVE_ID = /^[A-Za-z0-9_-]{43}$/;
+/** The L1 reward is the network price plus 1%, rounded up, so a transaction is likelier to be mined on its first try. */
+const L1_REWARD_PERCENT = 101n;
 
 export type AssetUploadData = string | Uint8Array;
 export type AssetUploadPhase = 'signing' | 'uploading';
@@ -106,7 +108,7 @@ export class AtomicAssetUploader {
 		if (!response.ok) throw new Error(`mint-price-${response.status}`);
 		const value = (await response.text()).trim();
 		if (!/^\d+$/.test(value)) throw new Error('mint-price-invalid');
-		return BigInt(value);
+		return (BigInt(value) * L1_REWARD_PERCENT + 99n) / 100n;
 	}
 
 	async assertOwner(owner: string): Promise<void> {
@@ -138,13 +140,13 @@ export class AtomicAssetUploader {
 		await this.assertOwner(owner);
 		if (request.target) assertAddress(request.target, 'invalid-mint-target');
 		const tags = normalizeUploadTags(request.tags);
-		if (!options.preflighted) {
-			const reward = await this.price(byteLength(request.data), options.signal, request.target);
-			await this.assertBalance(owner, reward, options.signal);
-		}
+		const reward = await this.price(byteLength(request.data), options.signal, request.target);
+		if (!options.preflighted) await this.assertBalance(owner, reward, options.signal);
 		options.signal?.throwIfAborted();
 		const transaction = await this.#createTransaction(
-			request.target ? { data: request.data, target: request.target, quantity: '1' } : { data: request.data },
+			request.target
+				? { data: request.data, target: request.target, quantity: '1', reward: reward.toString() }
+				: { data: request.data, reward: reward.toString() },
 			options.signal
 		);
 		const uploadKey = transaction.data_root
